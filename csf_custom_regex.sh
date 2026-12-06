@@ -104,7 +104,10 @@ if [ "$opt_version" -eq 1 ]; then
   echo "csf-custom-regex $VERSION"
   exit 0
 fi
-if [ "$((opt_install + opt_uninstall + opt_check + opt_dryrun + opt_status))" -eq 0 ]; then
+# Only enforce "an action is required" when executed directly; sourcing the
+# script (tests/smoke.sh unit-tests the helper functions) must not exit.
+if [ "${BASH_SOURCE[0]}" = "$0" ] &&
+   [ "$((opt_install + opt_uninstall + opt_check + opt_dryrun + opt_status))" -eq 0 ]; then
   usage >&2
   exit 1
 fi
@@ -131,6 +134,78 @@ pick_existing() {
     fi
   done
   return 1
+}
+
+# MariaDB/MySQL config files in roughly server-read order. Tests may override
+# the search list by setting DB_CONF_FILES before calling the helpers below.
+DB_CONF_FILES=()
+db_conf_files() {
+  local f
+  if [ "${#DB_CONF_FILES[@]}" -gt 0 ]; then
+    printf '%s\n' "${DB_CONF_FILES[@]}"
+    return 0
+  fi
+  for f in /etc/my.cnf /etc/mysql/my.cnf /etc/mysql/conf.d/*.cnf \
+           /etc/mysql/mariadb.conf.d/*.cnf /etc/mysql/mysql.conf.d/*.cnf \
+           /etc/my.cnf.d/*.cnf; do
+    if [ -f "$f" ]; then
+      printf '%s\n' "$f"
+    fi
+  done
+  return 0
+}
+
+# Echo the first uncommented skip_log_error/skip-log-error config file found
+# (the server then logs to syslog/journald instead of a file). Fail if none.
+db_skip_log_error() {
+  local f
+  while IFS= read -r f; do
+    if grep -qE '^[[:space:]]*skip[-_]log[-_]error' "$f" 2>/dev/null; then
+      printf '%s\n' "$f"
+      return 0
+    fi
+  done < <(db_conf_files)
+  return 1
+}
+
+# Echo the last uncommented log_error/log-error value found in the config
+# files; sets DB_LOG_ERROR_SRC to the file it came from. Fail if none set.
+DB_LOG_ERROR_SRC=''
+db_log_error() {
+  local f val found=''
+  DB_LOG_ERROR_SRC=''
+  while IFS= read -r f; do
+    val=$(grep -E '^[[:space:]]*log[-_]error[[:space:]]*=' "$f" 2>/dev/null |
+          tail -1 | sed -e 's/^[^=]*=//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    if [ -n "$val" ]; then
+      found="$val"
+      DB_LOG_ERROR_SRC="$f"
+    fi
+  done < <(db_conf_files)
+  [ -n "$found" ] || return 1
+  printf '%s\n' "$found"
+}
+
+# Diagnose where MariaDB/MySQL actually writes its error log. Echoes one of:
+#   syslog <file>   skip_log_error set: errors go to journald/syslog, no file
+#   file <path>     log_error points at an existing file
+#   missing <path>  log_error points at a file that does not exist
+#   none            nothing configured
+db_log_diagnose() {
+  local skip path
+  if skip=$(db_skip_log_error); then
+    printf 'syslog %s\n' "$skip"
+  elif path=$(db_log_error); then
+    if [ "$path" = syslog ]; then
+      printf 'syslog %s\n' "$DB_LOG_ERROR_SRC"
+    elif path_exists "$path"; then
+      printf 'file %s\n' "$path"
+    else
+      printf 'missing %s\n' "$path"
+    fi
+  else
+    printf 'none\n'
+  fi
 }
 
 # confirm "Question?" y|n  -- returns 0 for yes, 1 for no.
@@ -227,7 +302,7 @@ plan_skip() {
 }
 
 build_plan() {
-  local p
+  local p db_diag db_skip db_smtpauth
   setting_value=()
   setting_note=()
   problems=()
@@ -264,8 +339,32 @@ build_plan() {
     if p=$(pick_existing /var/log/mysql/error.log /var/log/mariadb/mariadb.log \
                        /var/log/mariadb/error.log /var/log/mysqld.log); then
       setting_value[CUSTOM5_LOG]="$p"
+      if db_skip=$(db_skip_log_error); then
+        notes+=("MariaDB/MySQL has skip_log_error set ($db_skip), so $p may never be written to: the mysql rules can stay inactive even with CUSTOM5_LOG wired. To enable file logging: remove skip_log_error, set log_error = $p, restart the DB service, re-run --check.")
+      fi
     else
-      plan_skip CUSTOM5_LOG 'MariaDB/MySQL detected but no error log found' problem
+      db_diag=$(db_log_diagnose)
+      case "$db_diag" in
+        'file '*)
+          setting_value[CUSTOM5_LOG]=${db_diag#file }
+          ;;
+        'syslog '*)
+          plan_skip CUSTOM5_LOG "MariaDB/MySQL logs to journald/syslog (skip_log_error set in ${db_diag#syslog }), so there is no error log file for the mysql rules; to enable file logging: set log_error to a standard path (e.g. /var/log/mysql/error.log or /var/log/mysqld.log), remove skip_log_error, restart the DB service, re-run --check" problem
+          ;;
+        'missing '*)
+          plan_skip CUSTOM5_LOG "log_error points at ${db_diag#missing }, which does not exist; create it or point log_error at an existing file" problem
+          ;;
+        *)
+          plan_skip CUSTOM5_LOG 'MariaDB/MySQL detected but no error log found and no log_error configured' problem
+          ;;
+      esac
+    fi
+    # The mysql rules in regex.custom.pm are gated on LF_SMTPAUTH.
+    if [ -r "$CSF_CONF" ]; then
+      db_smtpauth=$(conf_get LF_SMTPAUTH)
+      if [ -z "$db_smtpauth" ] || [ "$db_smtpauth" = '0' ]; then
+        notes+=('LF_SMTPAUTH is unset or 0 in csf.conf: the mysql rules are gated on it and stay inactive even with CUSTOM5_LOG wired')
+      fi
     fi
   else
     plan_skip CUSTOM5_LOG 'no MariaDB/MySQL server detected'
@@ -684,14 +783,18 @@ do_status() {
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
-if [ "$opt_check" -eq 1 ]; then
-  do_check
-elif [ "$opt_dryrun" -eq 1 ]; then
-  do_dryrun
-elif [ "$opt_install" -eq 1 ]; then
-  do_install
-elif [ "$opt_uninstall" -eq 1 ]; then
-  do_uninstall
-elif [ "$opt_status" -eq 1 ]; then
-  do_status
+# Only dispatch when executed directly; sourcing the script (tests/smoke.sh
+# unit-tests the helper functions) must not run the CLI.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  if [ "$opt_check" -eq 1 ]; then
+    do_check
+  elif [ "$opt_dryrun" -eq 1 ]; then
+    do_dryrun
+  elif [ "$opt_install" -eq 1 ]; then
+    do_install
+  elif [ "$opt_uninstall" -eq 1 ]; then
+    do_uninstall
+  elif [ "$opt_status" -eq 1 ]; then
+    do_status
+  fi
 fi
