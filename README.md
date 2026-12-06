@@ -79,6 +79,8 @@ Log paths are chosen by probing existing files, so Debian-family and RHEL-family
 
 > **Note on `CUSTOM6_LOG` (dovecot unknown user):** this rule can only match with a file-based passdb (e.g. `passwd-file`). With `passdb = pam` (common on Virtualmin/ISPConfig setups), PAM reports unknown users as a plain password mismatch, so dovecot never logs `unknown user` and the rule stays silent. Check with: `doveconf -n | grep -A1 'passdb {'`.
 
+> **Note on `CUSTOM5_LOG` (mysql rules):** Debian-family MariaDB packages log errors to journald by default (`skip_log_error` set in `50-mysqld_safe.cnf`, `log_error` commented out in `50-server.cnf`), so there is no error log file and the rules stay inactive. `--check` detects this and reports how to enable file logging. The mysql rules are also gated on `LF_SMTPAUTH` in `csf.conf`.
+
 ## Tests
 
 Every push to `master` and every pull request runs [CI](.github/workflows/ci.yml):
